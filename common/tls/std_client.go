@@ -29,6 +29,7 @@ type STDClientConfig struct {
 	verifyServerName bool
 	handshakeTimeout time.Duration
 	clientHello      clientHelloOptions
+	mixedCaseSNI     bool
 }
 
 func (c *STDClientConfig) ServerName() string {
@@ -44,6 +45,10 @@ func (c *STDClientConfig) SetServerName(serverName string) {
 		} else {
 			c.config.VerifyConnection = nil
 		}
+		return
+	}
+	if c.mixedCaseSNI {
+		c.config.ServerName = randomizeCase(serverName)
 		return
 	}
 	c.config.ServerName = serverName
@@ -215,6 +220,7 @@ func newSTDClient(ctx context.Context, logger logger.ContextLogger, serverAddres
 		verifyServerName: options.DisableSNI && !options.Insecure,
 		handshakeTimeout: handshakeTimeout,
 		clientHello:      clientHello,
+		mixedCaseSNI:     options.TLSTricks != nil && options.TLSTricks.MixedCaseSNI,
 	}
 	config.SetServerName(serverName)
 	if options.ECH != nil && options.ECH.Enabled {

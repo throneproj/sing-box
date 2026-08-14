@@ -34,6 +34,7 @@ var _ ParallelNetworkDialer = (*DefaultDialer)(nil)
 
 type DefaultDialer struct {
 	dialer                 tfo.Dialer
+	tlsFragment            *TLSFragment
 	udpListener            net.ListenConfig
 	udpBindPort            uint16
 	bind4                  option.BindAddress
@@ -228,8 +229,29 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
 			sourceAddresses = new(sourceaddr.Table)
 		}
 	}
+	var tlsFragment *TLSFragment = nil
+	if options.TLSFragment != nil && options.TLSFragment.Enabled {
+		tlsFragment = &TLSFragment{}
+		if options.TCPFastOpen {
+			return nil, E.New("TLS Fragmentation is not compatible with TCP Fast Open, set `tcp_fast_open` to `false` in your outbound if you intend to enable TLS fragmentation.")
+		}
+		tlsFragment.Enabled = true
+
+		sleep, err := option.Parse2IntRange(options.TLSFragment.Sleep)
+		if err != nil {
+			return nil, E.Cause(err, "invalid TLS fragment sleep period supplied")
+		}
+		tlsFragment.Sleep = sleep
+
+		size, err := option.Parse2IntRange(options.TLSFragment.Size)
+		if err != nil {
+			return nil, E.Cause(err, "invalid TLS fragment size supplied")
+		}
+		tlsFragment.Size = size
+	}
 	defaultDialer := &DefaultDialer{
 		dialer:                 tfo.Dialer{Dialer: dialer, DisableTFO: !options.TCPFastOpen},
+		tlsFragment:            tlsFragment,
 		udpListener:            listenConfig,
 		udpBindPort:            options.UDPBindPort,
 		bind4:                  bind4,
@@ -297,6 +319,10 @@ func (d *DefaultDialer) DialContext(ctx context.Context, network string, address
 			}
 			if networkName == N.NetworkTCP && !dialer.DisableTFO {
 				return d.newSlowOpenConn(ctx, network, address), nil
+			}
+			if networkName == N.NetworkTCP && d.tlsFragment != nil {
+				fragmentDialer := ExtendedTCPDialer{Dialer: dialer.Dialer, DisableTFO: true, TLSFragment: d.tlsFragment}
+				return fragmentDialer.DialContext(ctx, network, address)
 			}
 			if networkName == N.NetworkTCP || networkName == N.NetworkUDP {
 				return dialer.Dialer.DialContext(ctx, network, address.String())
