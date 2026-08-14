@@ -30,6 +30,7 @@ type STDClientConfig struct {
 	handshakeTimeout time.Duration
 	clientHello      clientHelloOptions
 	mixedCaseSNI     bool
+	customSNI        string
 }
 
 func (c *STDClientConfig) ServerName() string {
@@ -45,11 +46,18 @@ func (c *STDClientConfig) SetServerName(serverName string) {
 		}
 		return
 	}
+	wireName := serverName
+	if c.customSNI != "" {
+		wireName = c.customSNI
+		if c.verifyServerName {
+			c.config.VerifyPeerCertificate = verifyPeerCertificate(c.config.RootCAs, c.config.Time, serverName)
+		}
+	}
 	if c.mixedCaseSNI {
-		c.config.ServerName = randomizeCase(serverName)
+		c.config.ServerName = randomizeCase(wireName)
 		return
 	}
-	c.config.ServerName = serverName
+	c.config.ServerName = wireName
 }
 
 func (c *STDClientConfig) NextProtos() []string {
