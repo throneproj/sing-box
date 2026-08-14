@@ -435,7 +435,8 @@ func (r *NetworkManager) AutoDetectInterfaceFunc(selected **control.Interface) c
 			remoteAddr := M.ParseSocksaddr(address).Addr
 			if remoteAddr.IsValid() && !remoteAddr.IsUnspecified() {
 				iif, err := r.interfaceFinder.ByAddr(remoteAddr)
-				if err == nil {
+				// Binding to our own TUN feeds the packet back into the inbound that produced it, and that loop never ends.
+				if err == nil && !slices.Contains(r.interfaceMonitor.MyInterfaces(), iif.Name) {
 					if selected != nil {
 						*selected = iif
 					}
