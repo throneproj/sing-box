@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,6 +67,12 @@ type Endpoint struct {
 	statusAccess       sync.Mutex
 	statusUpdated      chan struct{}
 	hotpCounter        atomic.Uint64
+	scope              *adapter.Scope
+	startOnce          sync.Once
+	startErr           error
+	clientStarted      bool
+	loopGroup          sync.WaitGroup
+	everReady          atomic.Bool
 }
 
 type clientState struct {
@@ -383,6 +390,11 @@ func (e *Endpoint) handleTunnelConfiguration(event openconnect.TunnelConfigurati
 	if dnsTransport != nil {
 		dnsTransport.updateConfiguration(configuration)
 	}
+	searchDomains := make([]string, 0, len(preferredDomains))
+	for domain := range preferredDomains {
+		searchDomains = append(searchDomains, domain)
+	}
+	slices.Sort(searchDomains)
 	e.updateState(func(state *clientState) {
 		connectedSince := state.tunnelInfo.ConnectedSince
 		if event.Reason == openconnect.TunnelConfigurationEventInitial ||
@@ -396,10 +408,17 @@ func (e *Endpoint) handleTunnelConfiguration(event openconnect.TunnelConfigurati
 		state.preferredDomains = preferredDomains
 		state.configuration = configuration
 		state.tunnelInfo = adapter.VPNTunnelInfo{
-			Server:         e.server,
-			Flavor:         e.flavor,
-			Transport:      state.tunnelInfo.Transport,
+			Server:    e.server,
+			Flavor:    e.flavor,
+			Transport: state.tunnelInfo.Transport,
+			Routes: common.Map(configuration.Routes, func(route openconnecttransport.Route) netip.Prefix {
+				return route.Prefix
+			}),
+			ExcludedRoutes: common.Map(configuration.ExcludedRoutes, func(route openconnecttransport.Route) netip.Prefix {
+				return route.Prefix
+			}),
 			DNS:            configuration.DNS,
+			SearchDomains:  searchDomains,
 			MTU:            configuration.MTU,
 			ConnectedSince: connectedSince,
 		}
@@ -449,44 +468,66 @@ func (e *Endpoint) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		tunnelDevice.SetPacketWriter(e.writePacketBuffers)
 		e.device = tunnelDevice
 		e.deviceOptions = nil
+		e.scope = scope
+		// Registered here rather than by ensureStarted: a cleanup added by a start racing the scope close would never run.
+		scope.Add(e.closeClient)
 	case adapter.StartStatePostStart:
-		var loopGroup sync.WaitGroup
-		scope.Add(func() error {
-			loopGroup.Wait()
-			return nil
-		})
+		// Dials during preStart (rule-set downloads) come before PostStart, so the client also comes up on first use.
+		return e.ensureStarted()
+	}
+	return nil
+}
+
+// Never waits: the endpoint manager holds its lock while calling Start, and the client needs it to dial.
+func (e *Endpoint) ensureStarted() error {
+	e.startOnce.Do(func() {
+		if e.scope.Context().Err() != nil {
+			e.startErr = net.ErrClosed
+			return
+		}
 		if e.onDemand {
 			e.SetKeepIdleConnections(false)
 		}
 		err := e.client.Start()
 		if err != nil {
-			return err
+			e.startErr = err
+			return
 		}
-		scope.Add(e.client.Close)
+		e.clientStarted = true
 		e.stateAccess.Lock()
 		e.updateState(func(state *clientState) {
 			state.started = true
 		})
 		e.stateAccess.Unlock()
-		scope.Add(func() error {
-			e.stateAccess.Lock()
-			e.updateState(func(state *clientState) {
-				state.started = false
-			})
-			e.stateAccess.Unlock()
-			return nil
+		e.loopGroup.Go(func() {
+			e.readLoop(e.scope.Context())
 		})
-		loopGroup.Go(func() {
-			e.readLoop(scope.Context())
+		e.loopGroup.Go(func() {
+			e.watchClient(e.scope.Context())
 		})
-		loopGroup.Go(func() {
-			e.watchClient(scope.Context())
+		e.loopGroup.Go(func() {
+			e.watchActiveTransport(e.scope.Context())
 		})
-		loopGroup.Go(func() {
-			e.watchActiveTransport(scope.Context())
-		})
+	})
+	return e.startErr
+}
+
+func (e *Endpoint) closeClient() error {
+	// Waits out an in-flight ensureStarted and keeps any later one from starting the client.
+	e.startOnce.Do(func() {
+		e.startErr = net.ErrClosed
+	})
+	if !e.clientStarted {
+		return nil
 	}
-	return nil
+	e.stateAccess.Lock()
+	e.updateState(func(state *clientState) {
+		state.started = false
+	})
+	e.stateAccess.Unlock()
+	err := e.client.Close()
+	e.loopGroup.Wait()
+	return err
 }
 
 func (e *Endpoint) readLoop(ctx context.Context) {
@@ -526,28 +567,50 @@ func (e *Endpoint) SetKeepIdleConnections(keep bool) {
 }
 
 func (e *Endpoint) waitReady(ctx context.Context) error {
-	status := e.client.Status()
-	if status.Suspended {
-		return endpoint.ErrSuspended
+	var timeout <-chan time.Time
+	for {
+		updated := e.StatusUpdated()
+		status := e.client.Status()
+		if status.Suspended {
+			return endpoint.ErrSuspended
+		}
+		if status.Ready && e.ready() {
+			e.everReady.Store(true)
+			return nil
+		}
+		if status.TerminalError != nil {
+			return status.TerminalError
+		}
+		if e.client.PendingAuthChallenge() != nil {
+			return endpoint.ErrLoginRequired
+		}
+		// Until the tunnel has been up once, a dial waits for it instead of failing.
+		if !e.onDemand && e.everReady.Load() {
+			return endpoint.ErrNotReady
+		}
+		if timeout == nil {
+			timeout = time.After(C.TCPTimeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-e.scope.Context().Done():
+			return net.ErrClosed
+		case <-timeout:
+			return context.DeadlineExceeded
+		case <-updated:
+		}
 	}
-	if status.Ready && e.ready() {
-		return nil
-	}
-	if status.TerminalError != nil {
-		return status.TerminalError
-	}
-	if e.client.PendingAuthChallenge() != nil {
-		return endpoint.ErrLoginRequired
-	}
-	if !e.onDemand {
-		return endpoint.ErrNotReady
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, C.TCPTimeout)
-	defer cancel()
-	return e.client.WaitReady(waitCtx)
 }
 
 func (e *Endpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
+	// The tun inbound's GSO check probes without a destination; that is not a use.
+	if !destination.IsValid() {
+		return adapter.PreMatchFlow
+	}
+	if e.ensureStarted() != nil {
+		return adapter.PreMatchContinue
+	}
 	return adapter.PreMatchFlow
 }
 
@@ -585,6 +648,9 @@ func (e *Endpoint) ready() bool {
 }
 
 func (e *Endpoint) WritePackets(packets [][]byte) error {
+	if err := e.ensureStarted(); err != nil {
+		return err
+	}
 	if !e.ready() {
 		return endpoint.ErrNotReady
 	}
@@ -622,6 +688,9 @@ func (e *Endpoint) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkUDP:
 		e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	if err := e.ensureStarted(); err != nil {
+		return nil, err
+	}
 	readyErr := e.waitReady(ctx)
 	if readyErr != nil {
 		return nil, readyErr
@@ -641,6 +710,9 @@ func (e *Endpoint) DialContext(ctx context.Context, network string, destination 
 
 func (e *Endpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	e.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	if err := e.ensureStarted(); err != nil {
+		return nil, netip.Addr{}, err
+	}
 	readyErr := e.waitReady(ctx)
 	if readyErr != nil {
 		return nil, netip.Addr{}, readyErr

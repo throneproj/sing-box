@@ -61,6 +61,12 @@ type ClientEndpoint struct {
 	deviceStarted  bool
 	statusAccess   sync.Mutex
 	statusUpdated  chan struct{}
+	scope          *adapter.Scope
+	startOnce      sync.Once
+	startErr       error
+	clientStarted  bool
+	loopGroup      sync.WaitGroup
+	everReady      atomic.Bool
 }
 
 type clientState struct {
@@ -307,6 +313,8 @@ func (c *ClientEndpoint) buildClientOptions(options option.OpenVPNClientEndpoint
 			AuthRetry:           options.AuthRetry,
 			StaticChallenge:     options.StaticChallenge,
 			StaticChallengeEcho: options.StaticChallengeEcho,
+			NoCache:             options.AuthNoCache,
+			QueryCredentials:    options.QueryCredentials,
 		},
 		Pull: ovpn.ClientPullOptions{
 			Enabled:     true,
@@ -325,7 +333,7 @@ func (c *ClientEndpoint) buildStaticKeyClientOptions(options option.OpenVPNClien
 	if options.TLS != nil {
 		return ovpn.ClientOptions{}, E.New("`tls` options are not supported in `static_key` mode")
 	}
-	if options.Username != "" || options.Password != "" || (options.AuthRetry != "" && options.AuthRetry != "none") || options.StaticChallenge != "" || options.StaticChallengeEcho {
+	if options.Username != "" || options.Password != "" || (options.AuthRetry != "" && options.AuthRetry != "none") || options.StaticChallenge != "" || options.StaticChallengeEcho || options.AuthNoCache || options.QueryCredentials {
 		return ovpn.ClientOptions{}, E.New("username/password authentication is not supported in `static_key` mode")
 	}
 	if options.RouteNoPull || len(options.PullFilters) > 0 {
@@ -579,6 +587,13 @@ func (c *ClientEndpoint) handleTunnelConfiguration(event ovpn.TunnelConfiguratio
 		state.tunnelInfo.IPv4 = event.Configuration.LocalIPv4
 		state.tunnelInfo.IPv6 = event.Configuration.LocalIPv6
 		state.tunnelInfo.DNS = event.Configuration.DNS
+		state.tunnelInfo.Routes = common.Map(configuration.Routes, func(route ovpntransport.Route) netip.Prefix {
+			return route.Prefix
+		})
+		state.tunnelInfo.ExcludedRoutes = common.Map(configuration.ExcludedRoutes, func(route ovpntransport.Route) netip.Prefix {
+			return route.Prefix
+		})
+		state.tunnelInfo.SearchDomains = preferredDomains
 		state.tunnelInfo.MTU = configuration.MTU
 		if event.Reason == ovpn.TunnelConfigurationEventInitial || state.tunnelInfo.ConnectedSince.IsZero() {
 			state.tunnelInfo.ConnectedSince = time.Now()
@@ -636,41 +651,63 @@ func (c *ClientEndpoint) Start(stage adapter.StartStage, scope *adapter.Scope) e
 		tunnelDevice.SetPacketWriter(c.writePacketBuffers)
 		c.device = tunnelDevice
 		c.deviceOptions = nil
+		c.scope = scope
+		// Registered here rather than by ensureStarted: a cleanup added by a start racing the scope close would never run.
+		scope.Add(c.closeClient)
 	case adapter.StartStatePostStart:
-		var loopGroup sync.WaitGroup
-		scope.Add(func() error {
-			loopGroup.Wait()
-			return nil
-		})
+		// Dials during preStart (rule-set downloads) come before PostStart, so the client also comes up on first use.
+		return c.ensureStarted()
+	}
+	return nil
+}
+
+// Never waits: the endpoint manager holds its lock while calling Start, and the client needs it to dial.
+func (c *ClientEndpoint) ensureStarted() error {
+	c.startOnce.Do(func() {
+		if c.scope.Context().Err() != nil {
+			c.startErr = net.ErrClosed
+			return
+		}
 		if c.onDemand {
 			c.SetKeepIdleConnections(false)
 		}
 		err := c.client.Start()
 		if err != nil {
-			return err
+			c.startErr = err
+			return
 		}
-		scope.Add(c.client.Close)
+		c.clientStarted = true
 		c.stateAccess.Lock()
 		c.updateState(func(state *clientState) {
 			state.started = true
 		})
 		c.stateAccess.Unlock()
-		scope.Add(func() error {
-			c.stateAccess.Lock()
-			c.updateState(func(state *clientState) {
-				state.started = false
-			})
-			c.stateAccess.Unlock()
-			return nil
+		c.loopGroup.Go(func() {
+			c.readLoop(c.scope.Context())
 		})
-		loopGroup.Go(func() {
-			c.readLoop(scope.Context())
+		c.loopGroup.Go(func() {
+			c.watchClient(c.scope.Context())
 		})
-		loopGroup.Go(func() {
-			c.watchClient(scope.Context())
-		})
+	})
+	return c.startErr
+}
+
+func (c *ClientEndpoint) closeClient() error {
+	// Waits out an in-flight ensureStarted and keeps any later one from starting the client.
+	c.startOnce.Do(func() {
+		c.startErr = net.ErrClosed
+	})
+	if !c.clientStarted {
+		return nil
 	}
-	return nil
+	c.stateAccess.Lock()
+	c.updateState(func(state *clientState) {
+		state.started = false
+	})
+	c.stateAccess.Unlock()
+	err := c.client.Close()
+	c.loopGroup.Wait()
+	return err
 }
 
 func (c *ClientEndpoint) readLoop(ctx context.Context) {
@@ -718,6 +755,7 @@ func (c *ClientEndpoint) waitReady(ctx context.Context) error {
 			return endpoint.ErrSuspended
 		}
 		if status.Ready && c.ready() {
+			c.everReady.Store(true)
 			return nil
 		}
 		if status.TerminalError != nil {
@@ -726,7 +764,8 @@ func (c *ClientEndpoint) waitReady(ctx context.Context) error {
 		if c.client.PendingChallenge() != nil {
 			return endpoint.ErrLoginRequired
 		}
-		if !c.onDemand {
+		// Until the tunnel has been up once, a dial waits for it instead of failing.
+		if !c.onDemand && c.everReady.Load() {
 			return endpoint.ErrNotReady
 		}
 		if timeout == nil {
@@ -735,6 +774,8 @@ func (c *ClientEndpoint) waitReady(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-c.scope.Context().Done():
+			return net.ErrClosed
 		case <-timeout:
 			return context.DeadlineExceeded
 		case <-updated:
@@ -743,6 +784,13 @@ func (c *ClientEndpoint) waitReady(ctx context.Context) error {
 }
 
 func (c *ClientEndpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
+	// The tun inbound's GSO check probes without a destination; that is not a use.
+	if !destination.IsValid() {
+		return adapter.PreMatchFlow
+	}
+	if c.ensureStarted() != nil {
+		return adapter.PreMatchContinue
+	}
 	return adapter.PreMatchFlow
 }
 
@@ -780,6 +828,9 @@ func (c *ClientEndpoint) ready() bool {
 }
 
 func (c *ClientEndpoint) WritePackets(packets [][]byte) error {
+	if err := c.ensureStarted(); err != nil {
+		return err
+	}
 	state := c.state.Load()
 	if !state.started || !state.tunnelConfigured {
 		return endpoint.ErrNotReady
@@ -845,6 +896,9 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 	case N.NetworkUDP:
 		c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 	}
+	if err := c.ensureStarted(); err != nil {
+		return nil, err
+	}
 	readyErr := c.waitReady(ctx)
 	if readyErr != nil {
 		return nil, readyErr
@@ -864,6 +918,9 @@ func (c *ClientEndpoint) DialContext(ctx context.Context, network string, destin
 
 func (c *ClientEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
 	c.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	if err := c.ensureStarted(); err != nil {
+		return nil, netip.Addr{}, err
+	}
 	readyErr := c.waitReady(ctx)
 	if readyErr != nil {
 		return nil, netip.Addr{}, readyErr
