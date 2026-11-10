@@ -328,6 +328,7 @@ func (w *Endpoint) newLink(wgDevice *wireguard.Device[struct{}]) *udp.Link[struc
 		return udp.NewLink(w.ctx, wgDevice, options, w.listenPort)
 	}
 	options.UDPListener = w.udpDialer
+	options.NewOpener = w.udpDialer.QUICOpener()
 	powerManager := service.FromContext[*powerreport.Manager](w.ctx)
 	if powerManager != nil {
 		recorder := powerManager.Recorder()
