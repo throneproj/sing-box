@@ -229,6 +229,10 @@ func (c *ClientEndpoint) InterfaceUpdated(ctx context.Context) {
 	c.client.RestartSession()
 }
 
+func (c *ClientEndpoint) WaitReady(ctx context.Context) error {
+	return c.client.WaitReady(ctx)
+}
+
 func (c *ClientEndpoint) OnDemand() bool {
 	return c.onDemand
 }
