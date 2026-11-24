@@ -6,6 +6,7 @@ import (
 	"runtime"
 	runtimeDebug "runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -70,6 +71,8 @@ type StartedService struct {
 	logLines                  logRing
 	logSubscriber             *observable.Subscriber[*log.Entry]
 	logObserver               *observable.Observer[*log.Entry]
+	logStreams                atomic.Int32
+	attachedLogFactory        log.Factory
 	defaultLogLevel           log.Level
 	defaultLogLevelSubscriber *observable.Subscriber[struct{}]
 	defaultLogLevelObserver   *observable.Observer[struct{}]
@@ -439,6 +442,8 @@ func (s *StartedService) SubscribeServiceStatus(empty *emptypb.Empty, server grp
 }
 
 func (s *StartedService) SubscribeLog(empty *emptypb.Empty, server grpc.ServerStreamingServer[Log]) error {
+	s.logStreams.Add(1)
+	defer s.logStreams.Add(-1)
 	levelSubscription, levelDone, err := s.defaultLogLevelObserver.Subscribe()
 	if err != nil {
 		return err
