@@ -38,8 +38,10 @@ type Router struct {
 	network                       adapter.NetworkManager
 	httpClientManager             adapter.HTTPClientManager
 	rules                         []adapter.Rule
+	dnsRules                      []option.DNSRule
 	staticFindProcessLevel        process.FindLevel
 	ruleSetFindProcessLevel       atomic.Uint32
+	dnsFindProcess                atomic.Bool
 	ruleSetFindProcessLevelAccess sync.Mutex
 	hasUpdatableRuleSet           bool
 	needFindNeighbor              bool
@@ -60,7 +62,7 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
 	var findProcessLevel process.FindLevel
 	if options.FindProcess || hasRule(options.Rules, isProcessPathRule) || hasDNSRule(dnsOptions.Rules, isProcessPathDNSRule) {
 		findProcessLevel = process.FindLevelPath
-	} else if hasRule(options.Rules, isProcessOwnerRule) || hasDNSRule(dnsOptions.Rules, isProcessOwnerDNSRule) || C.IsAndroid && platformInterface != nil {
+	} else if hasRule(options.Rules, isProcessOwnerRule) || hasDNSRule(dnsOptions.Rules, isProcessOwnerDNSRule) {
 		findProcessLevel = process.FindLevelOwner
 	}
 	return &Router{
@@ -74,6 +76,7 @@ func NewRouter(ctx context.Context, logFactory log.Factory, options option.Route
 		network:                service.FromContext[adapter.NetworkManager](ctx),
 		httpClientManager:      service.FromContext[adapter.HTTPClientManager](ctx),
 		rules:                  make([]adapter.Rule, 0, len(options.Rules)),
+		dnsRules:               dnsOptions.Rules,
 		ruleSetMap:             make(map[string]adapter.RuleSet),
 		staticFindProcessLevel: findProcessLevel,
 		needFindNeighbor:       hasRule(options.Rules, isNeighborRule) || hasDNSRule(dnsOptions.Rules, isNeighborDNSRule) || hasLocalNeighborDNSServer(dnsOptions.Servers) || options.FindNeighbor,
@@ -316,6 +319,21 @@ func (r *Router) updateRuleSetFindProcessLevel() {
 		}
 	}
 	r.ruleSetFindProcessLevel.Store(uint32(level))
+	r.dnsFindProcess.Store(hasDNSRule(r.dnsRules, func(rule option.DefaultDNSRule) bool {
+		if isProcessOwnerDNSRule(rule) || isProcessPathDNSRule(rule) {
+			return true
+		}
+		for _, tag := range rule.RuleSet {
+			ruleSet, loaded := r.ruleSetMap[tag]
+			if loaded {
+				metadata := ruleSet.Metadata()
+				if metadata.ContainsProcessOwnerRule || metadata.ContainsProcessPathRule {
+					return true
+				}
+			}
+		}
+		return false
+	}))
 }
 
 func (r *Router) NeedFindNeighbor() bool {
