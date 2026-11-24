@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/tls"
@@ -16,6 +17,9 @@ import (
 )
 
 var errFallback = E.New("fallback to HTTP/1.1")
+
+// Networks drop idle TCP mappings silently, so a query on an older connection waits out the whole DNS timeout.
+const httpsIdleConnTimeout = 30 * time.Second
 
 type HTTPSTransportWrapper struct {
 	http2Transport *http.Transport
@@ -39,8 +43,9 @@ func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback 
 		return wrapper.trackConn(conn)
 	}
 	wrapper.httpTransport = &http.Transport{
-		DialContext:    dial,
-		DialTLSContext: dial,
+		DialContext:     dial,
+		DialTLSContext:  dial,
+		IdleConnTimeout: httpsIdleConnTimeout,
 	}
 	wrapper.http2Transport = httpclient.NewHTTP2Transport(nil, func(ctx context.Context, _, _ string) (net.Conn, error) {
 		if fallback.Load() {
@@ -57,6 +62,7 @@ func NewHTTPSTransportWrapper(dialer N.Dialer, serverAddr M.Socksaddr, fallback 
 		}
 		return wrapper.trackConn(conn)
 	})
+	wrapper.http2Transport.IdleConnTimeout = httpsIdleConnTimeout
 	return wrapper
 }
 
