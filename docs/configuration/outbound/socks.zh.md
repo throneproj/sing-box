@@ -14,6 +14,7 @@
   "password": "admin",
   "network": "udp",
   "udp_over_tcp": false | {},
+  "use_gateway": false,
 
   ... // 拨号字段
 }
@@ -60,6 +61,10 @@ SOCKS5 密码。
 UDP over TCP 配置。
 
 参阅 [UDP Over TCP](/zh/configuration/shared/udp-over-tcp/)。
+
+#### use_gateway
+
+连接到默认网络的网关（每次连接时查询）而不是 `server`，此时 `server` 被忽略。
 
 ### 拨号字段
 

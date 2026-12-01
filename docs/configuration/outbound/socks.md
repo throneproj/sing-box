@@ -14,6 +14,7 @@
   "password": "admin",
   "network": "udp",
   "udp_over_tcp": false | {},
+  "use_gateway": false,
 
   ... // Dial Fields
 }
@@ -60,6 +61,10 @@ Both is enabled by default.
 UDP over TCP protocol settings.
 
 See [UDP Over TCP](/configuration/shared/udp-over-tcp/) for details.
+
+#### use_gateway
+
+Connect to the default network's gateway, looked up on every connection, instead of `server`, which is then ignored.
 
 ### Dial Fields
 

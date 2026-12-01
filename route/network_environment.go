@@ -43,12 +43,7 @@ func (r *NetworkManager) updateNetworkEnvironment() {
 		wifiSSID        string
 	)
 	if defaultInterface != nil {
-		gateways := defaultInterface.Gateways
-		if len(gateways) == 0 {
-			gateways = systemGateways(defaultInterface.Interface.Index)
-		}
-		gateways = common.Uniq(gateways)
-		slices.SortFunc(gateways, netip.Addr.Compare)
+		gateways := interfaceGateways(defaultInterface)
 		gatewayStrings = common.Map(gateways, netip.Addr.String)
 		wifiState := r.WIFIState()
 		if wifiState.SSID != "" {
@@ -93,6 +88,24 @@ func (r *NetworkManager) updateNetworkEnvironment() {
 		r.logger.Info("updated network environment: ", strings.Join(options, ", "))
 	}
 	r.FlushSystemDNSCache()
+}
+
+func (r *NetworkManager) DefaultGateways() []netip.Addr {
+	defaultInterface := r.DefaultNetworkInterface()
+	if defaultInterface == nil {
+		return nil
+	}
+	return interfaceGateways(defaultInterface)
+}
+
+func interfaceGateways(networkInterface *adapter.NetworkInterface) []netip.Addr {
+	gateways := networkInterface.Gateways
+	if len(gateways) == 0 {
+		gateways = systemGateways(networkInterface.Interface.Index)
+	}
+	gateways = common.Uniq(gateways)
+	slices.SortFunc(gateways, netip.Addr.Compare)
+	return gateways
 }
 
 func formatEnvironmentValues(values []string) string {
