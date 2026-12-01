@@ -78,6 +78,7 @@ type SOCKSOutboundOptions struct {
 	Password   string             `json:"password,omitempty"`
 	Network    NetworkList        `json:"network,omitempty"`
 	UDPOverTCP *UDPOverTCPOptions `json:"udp_over_tcp,omitempty"`
+	UseGateway bool               `json:"use_gateway,omitempty"`
 }
 
 type _HTTPOutboundOptions struct {
