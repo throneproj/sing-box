@@ -46,15 +46,19 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain())
+	outboundDialer, err := dialer.New(ctx, options.DialerOptions, options.ServerIsDomain() && !options.UseGateway)
 	if err != nil {
 		return nil, err
+	}
+	serverAddr := options.ServerOptions.Build()
+	if options.UseGateway {
+		outboundDialer = newGatewayDialer(ctx, outboundDialer, serverAddr)
 	}
 	outbound := &Outbound{
 		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeSOCKS, tag, options.Network.Build(), options.DialerOptions),
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
 		logger:    logger,
-		client:    socks.NewClient(outboundDialer, options.ServerOptions.Build(), version, options.Username, options.Password),
+		client:    socks.NewClient(outboundDialer, serverAddr, version, options.Username, options.Password),
 		resolve:   version == socks.Version4,
 	}
 	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
