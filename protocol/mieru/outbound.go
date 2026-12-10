@@ -2,9 +2,10 @@ package mieru
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -44,14 +45,14 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 
 	config, err := buildMieruClientConfig(options, mieruDialer{dialer: outboundDialer})
 	if err != nil {
-		return nil, fmt.Errorf("failed to build mieru client config: %w", err)
+		return nil, err
 	}
 	c := mieruclient.NewClient()
 	if err := c.Store(config); err != nil {
-		return nil, fmt.Errorf("failed to store mieru client config: %w", err)
+		return nil, E.Cause(err, "store mieru client config")
 	}
 	if err := c.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start mieru client: %w", err)
+		return nil, E.Cause(err, "start mieru client")
 	}
 	logger.InfoContext(ctx, "mieru client is started")
 
@@ -172,112 +173,177 @@ func socksAddrToNetAddrSpec(sa M.Socksaddr, network string) (mierumodel.NetAddrS
 }
 
 func buildMieruClientConfig(options option.MieruOutboundOptions, dialer mieruDialer) (*mieruclient.ClientConfig, error) {
-	if err := validateMieruOptions(options); err != nil {
-		return nil, fmt.Errorf("failed to validate mieru options: %w", err)
+	if options.Server == "" {
+		return nil, E.New("missing server address")
 	}
-
-	var transportProtocol *mierupb.TransportProtocol
-	switch options.Transport {
-	case "TCP":
-		transportProtocol = mierupb.TransportProtocol_TCP.Enum()
-	case "UDP":
-		transportProtocol = mierupb.TransportProtocol_UDP.Enum()
+	if options.UserName == "" {
+		return nil, E.New("missing username")
 	}
-	server := &mierupb.ServerEndpoint{}
-	if options.ServerPort != 0 {
-		server.PortBindings = append(server.PortBindings, &mierupb.PortBinding{
-			Port:     proto.Int32(int32(options.ServerPort)),
-			Protocol: transportProtocol,
-		})
+	if options.Password == "" {
+		return nil, E.New("missing password")
 	}
-	for _, pr := range options.ServerPortRanges {
-		server.PortBindings = append(server.PortBindings, &mierupb.PortBinding{
-			PortRange: proto.String(pr),
-			Protocol:  transportProtocol,
-		})
+	portBindings, err := buildMieruPortBindings(options)
+	if err != nil {
+		return nil, err
+	}
+	server := &mierupb.ServerEndpoint{
+		PortBindings: portBindings,
 	}
 	if M.IsDomainName(options.Server) {
 		server.DomainName = proto.String(options.Server)
 	} else {
 		server.IpAddress = proto.String(options.Server)
 	}
-	config := &mieruclient.ClientConfig{
-		Profile: &mierupb.ClientProfile{
-			ProfileName: proto.String("sing-box"),
-			User: &mierupb.User{
-				Name:     proto.String(options.UserName),
-				Password: proto.String(options.Password),
-			},
-			Servers: []*mierupb.ServerEndpoint{server},
+	profile := &mierupb.ClientProfile{
+		ProfileName: proto.String("sing-box"),
+		User: &mierupb.User{
+			Name:     proto.String(options.UserName),
+			Password: proto.String(options.Password),
 		},
+		Servers: []*mierupb.ServerEndpoint{server},
+	}
+	if options.Multiplexing != "" {
+		level, loaded := mierupb.MultiplexingLevel_value[options.Multiplexing]
+		if !loaded {
+			return nil, E.New("unknown multiplexing level: ", options.Multiplexing)
+		}
+		profile.Multiplexing = &mierupb.MultiplexingConfig{
+			Level: mierupb.MultiplexingLevel(level).Enum(),
+		}
+	}
+	if options.HandshakeMode != "" {
+		mode, loaded := mierupb.HandshakeMode_value[options.HandshakeMode]
+		if !loaded {
+			return nil, E.New("unknown handshake mode: ", options.HandshakeMode)
+		}
+		profile.HandshakeMode = mierupb.HandshakeMode(mode).Enum()
+	}
+	if options.MTU != 0 {
+		if options.MTU < 1280 || options.MTU > 1500 {
+			return nil, E.New("mtu must be between 1280 and 1500")
+		}
+		profile.Mtu = proto.Int32(int32(options.MTU))
+	}
+	if options.TrafficPattern != "" {
+		trafficPattern, err := mierutp.Decode(options.TrafficPattern)
+		if err != nil {
+			return nil, E.Cause(err, "decode traffic pattern")
+		}
+		err = mierutp.Validate(trafficPattern)
+		if err != nil {
+			return nil, E.Cause(err, "invalid traffic pattern")
+		}
+		profile.TrafficPattern = trafficPattern
+	}
+	return &mieruclient.ClientConfig{
+		Profile:      profile,
 		Dialer:       dialer,
 		PacketDialer: dialer,
 		DNSConfig: &mierucommon.ClientDNSConfig{
 			BypassDialerDNS: true,
 		},
-	}
-	if multiplexing, ok := mierupb.MultiplexingLevel_value[options.Multiplexing]; ok {
-		config.Profile.Multiplexing = &mierupb.MultiplexingConfig{
-			Level: mierupb.MultiplexingLevel(multiplexing).Enum(),
-		}
-	}
-	if options.TrafficPattern != "" {
-		trafficPattern, _ := mierutp.Decode(options.TrafficPattern)
-		config.Profile.TrafficPattern = trafficPattern
-	}
-	return config, nil
+	}, nil
 }
 
-func validateMieruOptions(options option.MieruOutboundOptions) error {
-	if options.Server == "" {
-		return fmt.Errorf("server is empty")
-	}
-	if options.ServerPort == 0 && len(options.ServerPortRanges) == 0 {
-		return fmt.Errorf("either server_port or server_ports must be set")
-	}
-	for _, pr := range options.ServerPortRanges {
-		begin, end, err := beginAndEndPortFromPortRange(pr)
+func buildMieruPortBindings(options option.MieruOutboundOptions) ([]*mierupb.PortBinding, error) {
+	var transport *mierupb.TransportProtocol
+	if options.Transport != "" {
+		var err error
+		transport, err = parseMieruTransport(options.Transport)
 		if err != nil {
-			return fmt.Errorf("invalid server_ports format")
+			return nil, err
 		}
-		if begin < 1 || begin > 65535 {
-			return fmt.Errorf("begin port must be between 1 and 65535")
-		}
-		if end < 1 || end > 65535 {
-			return fmt.Errorf("end port must be between 1 and 65535")
-		}
-		if begin > end {
-			return fmt.Errorf("begin port must be less than or equal to end port")
-		}
+	} else if options.ServerPort != 0 || len(options.ServerPortRanges) > 0 {
+		return nil, E.New("missing transport")
 	}
-	if options.Transport != "TCP" && options.Transport != "UDP" {
-		return fmt.Errorf("transport must be TCP or UDP")
+	var portBindings []*mierupb.PortBinding
+	if options.ServerPort != 0 {
+		portBindings = append(portBindings, &mierupb.PortBinding{
+			Port:     proto.Int32(int32(options.ServerPort)),
+			Protocol: transport,
+		})
 	}
-	if options.UserName == "" {
-		return fmt.Errorf("username is empty")
-	}
-	if options.Password == "" {
-		return fmt.Errorf("password is empty")
-	}
-	if options.Multiplexing != "" {
-		if _, ok := mierupb.MultiplexingLevel_value[options.Multiplexing]; !ok {
-			return fmt.Errorf("invalid multiplexing level: %s", options.Multiplexing)
-		}
-	}
-	if options.TrafficPattern != "" {
-		trafficPattern, err := mierutp.Decode(options.TrafficPattern)
+	for _, portRange := range options.ServerPortRanges {
+		err := validateMieruPortRange(portRange)
 		if err != nil {
-			return fmt.Errorf("failed to decode traffic pattern %q: %w", options.TrafficPattern, err)
+			return nil, E.Cause(err, "server_ports")
 		}
-		if err := mierutp.Validate(trafficPattern); err != nil {
-			return fmt.Errorf("invalid traffic pattern %q: %w", options.TrafficPattern, err)
+		portBindings = append(portBindings, &mierupb.PortBinding{
+			PortRange: proto.String(portRange),
+			Protocol:  transport,
+		})
+	}
+	for i, binding := range options.PortBindings {
+		portBinding, err := buildMieruPortBinding(binding, transport)
+		if err != nil {
+			return nil, E.Cause(err, "port_bindings[", i, "]")
 		}
+		portBindings = append(portBindings, portBinding)
+	}
+	if len(portBindings) == 0 {
+		return nil, E.New("missing server_port, server_ports or port_bindings")
+	}
+	return portBindings, nil
+}
+
+func buildMieruPortBinding(binding option.MieruPortBinding, transport *mierupb.TransportProtocol) (*mierupb.PortBinding, error) {
+	if binding.Transport != "" {
+		var err error
+		transport, err = parseMieruTransport(binding.Transport)
+		if err != nil {
+			return nil, err
+		}
+	} else if transport == nil {
+		return nil, E.New("missing transport")
+	}
+	switch {
+	case binding.Port != 0 && binding.PortRange != "":
+		return nil, E.New("port and port_range are mutually exclusive")
+	case binding.Port != 0:
+		return &mierupb.PortBinding{
+			Port:     proto.Int32(int32(binding.Port)),
+			Protocol: transport,
+		}, nil
+	case binding.PortRange != "":
+		err := validateMieruPortRange(binding.PortRange)
+		if err != nil {
+			return nil, err
+		}
+		return &mierupb.PortBinding{
+			PortRange: proto.String(binding.PortRange),
+			Protocol:  transport,
+		}, nil
+	default:
+		return nil, E.New("missing port or port_range")
+	}
+}
+
+func parseMieruTransport(transport string) (*mierupb.TransportProtocol, error) {
+	switch transport {
+	case "TCP":
+		return mierupb.TransportProtocol_TCP.Enum(), nil
+	case "UDP":
+		return mierupb.TransportProtocol_UDP.Enum(), nil
+	default:
+		return nil, E.New("unknown transport: ", transport)
+	}
+}
+
+func validateMieruPortRange(portRange string) error {
+	beginPort, endPort, found := strings.Cut(portRange, "-")
+	if !found {
+		return E.New("bad port range: ", portRange)
+	}
+	begin, err := strconv.ParseUint(beginPort, 10, 16)
+	if err != nil {
+		return E.Cause(err, "bad port range: ", portRange)
+	}
+	end, err := strconv.ParseUint(endPort, 10, 16)
+	if err != nil {
+		return E.Cause(err, "bad port range: ", portRange)
+	}
+	if begin == 0 || begin > end {
+		return E.New("bad port range: ", portRange)
 	}
 	return nil
-}
-
-func beginAndEndPortFromPortRange(portRange string) (int, int, error) {
-	var begin, end int
-	_, err := fmt.Sscanf(portRange, "%d-%d", &begin, &end)
-	return begin, end, err
 }
