@@ -24,10 +24,11 @@ type MieruPortBinding struct {
 
 type MieruInboundOptions struct {
 	ListenOptions
-	Users               []MieruUser `json:"users,omitempty"`
-	Transport           string      `json:"transport,omitempty"`
-	TrafficPattern      string      `json:"traffic_pattern,omitempty"`
-	UserHintIsMandatory bool        `json:"user_hint_is_mandatory,omitempty"`
+	Users          []MieruUser `json:"users,omitempty"`
+	Transport      string      `json:"transport,omitempty"`
+	TrafficPattern string      `json:"traffic_pattern,omitempty"`
+	// Deprecated: mieru 3.41 always requires the user hint.
+	UserHintIsMandatory bool `json:"user_hint_is_mandatory,omitempty"`
 }
 
 type MieruUser struct {
