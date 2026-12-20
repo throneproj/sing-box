@@ -14,7 +14,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
-	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/iponly"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
@@ -136,10 +135,14 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	mtu := endpointMTU(options)
 	quicConfig := newQUICConfig(options, stdConfig.HandshakeTimeout())
-	http2Options := options.HTTP2Options
-	http2Options.KeepAlivePeriod = badoption.Duration(quicConfig.KeepAlivePeriod)
 	h2Transport, err := http2.ConfigureTransports(&http.Transport{
-		HTTP2: httpclient.NewHTTP2Config(http2Options),
+		HTTP2: &http.HTTP2Config{
+			MaxReceiveBufferPerStream:     int(options.StreamReceiveWindow.Value()),
+			MaxReceiveBufferPerConnection: int(options.ConnectionReceiveWindow.Value()),
+			MaxConcurrentStreams:          options.MaxConcurrentStreams,
+			SendPingTimeout:               quicConfig.KeepAlivePeriod,
+			PingTimeout:                   time.Duration(options.IdleTimeout),
+		},
 	})
 	if err != nil {
 		return nil, E.Cause(err, "configure HTTP/2 transport")
