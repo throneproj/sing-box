@@ -3,6 +3,7 @@
 package tailscale
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"net"
@@ -125,7 +126,11 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		if options.DisableControlDERPServers {
 			return nil, E.New("`derp_dialer` requires `derp_servers` when `disable_control_derp_servers` is enabled")
 		}
-		if options.DERPDialer.Detour.Tag != "" && options.DERPRegion == 0 {
+		// STUN runs over the WireGuard detour, so regions are measured correctly when DERP shares it.
+		sharedDetour := options.WireGuardDialer != nil &&
+			options.WireGuardDialer.Detour.Tag == options.DERPDialer.Detour.Tag &&
+			bytes.Equal(options.WireGuardDialer.Detour.Parameters, options.DERPDialer.Detour.Parameters)
+		if options.DERPDialer.Detour.Tag != "" && options.DERPRegion == 0 && !sharedDetour {
 			return nil, E.New("`derp_dialer.detour` requires `derp_region` or `derp_servers`")
 		}
 	}
