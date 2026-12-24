@@ -107,6 +107,11 @@ type AutoSelectorOutboundOptions struct {
 	InterruptExistConnections bool `json:"interrupt_exist_connections,omitempty"`
 
 	Passive *AutoSelectorPassiveOptions `json:"passive,omitempty"`
+
+	// StallCheck loads 32 KB from the members in use and those ready to take over. Some networks let about 16 KB
+	// through from a server and then freeze the connection, which no probe reaches. A member that freezes is held out
+	// of the selection, for longer each time it repeats.
+	StallCheck bool `json:"stall_check,omitempty"`
 }
 
 // AutoSelectorPassiveOptions scores members on the connections they carry, not

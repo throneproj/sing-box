@@ -233,6 +233,9 @@ type AutoSelector struct {
 	sites         map[string]*siteRecord
 	sitesPrunedAt time.Time
 
+	stallCheck    bool
+	stallChecking bool
+
 	interruptGroup               *interrupt.Group
 	attachedGroup                *interrupt.Group
 	interruptExternalConnections bool
@@ -328,6 +331,7 @@ func NewAutoSelector(ctx context.Context, router adapter.Router, logger log.Cont
 		warm:                         options.Warm,
 		failbackChecks:               options.FailbackChecks,
 		failbackDelay:                time.Duration(options.FailbackDelay),
+		stallCheck:                   options.StallCheck,
 		interruptGroup:               interrupt.NewGroup(),
 		attachedGroup:                interrupt.NewGroup(),
 		interruptExternalConnections: options.InterruptExistConnections,
@@ -768,6 +772,10 @@ func (s *AutoSelector) pinnedFor(network string, byTag map[string]*rankedNode) a
 	if !loaded || node.tier != tierHealthy || node.suspect {
 		return nil
 	}
+	if node.unproven && s.members[s.pinnedTag].stall.step > 0 {
+		// It froze before, so it has to pass a check to come back.
+		return nil
+	}
 	detour, loaded := s.outbounds[s.pinnedTag]
 	if !loaded || !common.Contains(detour.Network(), network) {
 		return nil
@@ -850,6 +858,7 @@ func (s *AutoSelector) InterfaceUpdated(_ context.Context) {
 	if s.started && s.observeNetworkLocked(index, environment) {
 		for _, health := range s.members {
 			health.networkAt = now
+			health.stall = stallHealth{}
 		}
 		s.sweepPending = true
 	}
@@ -1459,6 +1468,7 @@ func (s *AutoSelector) enterSuspended(now time.Time, since time.Time) {
 		if health.clearCooldownSince(since) {
 			rolledCooldowns++
 		}
+		health.stall.rollbackSince(since)
 	}
 	s.rollbackPassiveLocked(since)
 	s.access.Unlock()
@@ -1621,10 +1631,13 @@ func (s *AutoSelector) evaluateLocked(now time.Time) {
 			node.tier = tierUntested
 		case !stats.Alive():
 			node.tier = tierDead
+		case health.stall.heldOut(now):
+			node.tier = tierStalled
 		default:
 			node.tier = tierHealthy
 		}
 		node.slow = s.maxRTT > 0 && node.tier == tierHealthy && node.latency >= s.maxRTT
+		node.unproven = s.stallCheck && !health.stall.passed()
 		if s.passive {
 			node.suspect = health.passive.suspect(now)
 		}
@@ -1666,6 +1679,7 @@ func (s *AutoSelector) evaluateLocked(now time.Time) {
 	}
 	s.updateSelectionLocked(qualified, byTag, now)
 	s.refreshActiveSetLocked()
+	s.checkStallsLocked(byTag, now)
 }
 
 func (s *AutoSelector) qualifies(node *rankedNode) bool {
@@ -1726,19 +1740,35 @@ func (s *AutoSelector) updateNetworkSelectionLocked(network string, qualified []
 		}
 	}
 	current := s.selectedFor(network)
+	currentTier := tierCooldown
+	if current != nil {
+		if node, loaded := byTag[current.Tag()]; loaded {
+			currentTier = node.tier
+		}
+	}
+
+	// Traffic only moves to members that passed the stall check. While none has, one that still answers keeps it.
+	proven := common.Filter(candidates, func(node *rankedNode) bool { return !node.unproven })
+	if len(proven) > 0 {
+		candidates = proven
+	} else if len(candidates) > 0 && (currentTier == tierHealthy || currentTier == tierStalled) {
+		return
+	}
 
 	if len(candidates) == 0 {
 		// Nothing qualified for this network. Keep whatever we have if it still
 		// looks usable, else fall back to the best ranked member that supports
 		// it, however poor.
-		if current != nil {
-			if node, loaded := byTag[current.Tag()]; loaded && node.tier == tierHealthy {
-				return
-			}
+		if currentTier == tierHealthy {
+			return
 		}
 		for _, node := range s.ranked {
 			if node.tier == tierCooldown {
 				continue
+			}
+			if currentTier == tierStalled && node.tier != tierHealthy {
+				// It still answers, which is as much as the rest can promise.
+				return
 			}
 			if detour, loaded := s.outbounds[node.tag]; loaded && common.Contains(detour.Network(), network) {
 				s.setSelectedLocked(detour, network, "fallback: no qualified member", now, true)
@@ -1954,16 +1984,20 @@ func (s *AutoSelector) pickBalancedLocked(network string, tried map[string]bool,
 	return candidates[rand.Intn(len(candidates))]
 }
 
-// balanceSetLocked is what balancing spreads over: the qualified members, kept to the tier in use under the
-// priority strategy so traffic never leaks into a lower one.
+// balanceSetLocked is what balancing spreads over: the qualified members, only those that passed the stall check once
+// any has, kept to the tier in use under the priority strategy so traffic never leaks into a lower one.
 func (s *AutoSelector) balanceSetLocked(network string) []string {
+	qualified := s.qualified
+	if proven := common.Filter(qualified, func(tag string) bool { return s.members[tag].stall.passed() }); len(proven) > 0 {
+		qualified = proven
+	}
 	current := s.selectedFor(network)
 	if s.strategy != StrategyPriority || current == nil {
-		return s.qualified
+		return qualified
 	}
 	top := s.priority[current.Tag()]
-	members := make([]string, 0, len(s.qualified))
-	for _, tag := range s.qualified {
+	members := make([]string, 0, len(qualified))
+	for _, tag := range qualified {
 		if s.priority[tag] == top {
 			members = append(members, tag)
 		}

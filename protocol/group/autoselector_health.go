@@ -25,6 +25,7 @@ const (
 const (
 	tierHealthy = iota
 	tierUntested
+	tierStalled
 	tierDead
 	tierCooldown
 )
@@ -87,6 +88,7 @@ type memberHealth struct {
 	cooldownStep  int
 
 	passive passiveHealth
+	stall   stallHealth
 }
 
 func newMemberHealth(tag string, capacity int, validity time.Duration) *memberHealth {
@@ -304,6 +306,8 @@ type rankedNode struct {
 	suspect bool
 	// Healthy, but its latency is over max_rtt.
 	slow bool
+	// Has not passed the stall check on this network.
+	unproven bool
 }
 
 func (n *rankedNode) state() string {
@@ -318,6 +322,8 @@ func (n *rankedNode) state() string {
 		return "ok"
 	case tierUntested:
 		return "untested"
+	case tierStalled:
+		return "stalled"
 	case tierDead:
 		return "dead"
 	default:
