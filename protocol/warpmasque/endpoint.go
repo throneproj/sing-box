@@ -23,6 +23,7 @@ import (
 	"github.com/sagernet/sing-box/transport/device"
 	masquetransport "github.com/sagernet/sing-box/transport/warpmasque"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json/badoption"
@@ -64,6 +65,7 @@ type Endpoint struct {
 	loopContext     context.Context
 	cancelLoop      context.CancelFunc
 	outboundDialer  N.Dialer
+	handshakeDialer N.Dialer
 	serverName      string
 	serverAddr      M.Socksaddr
 	tlsOptions      option.OutboundTLSOptions
@@ -105,6 +107,14 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	default:
 		return nil, E.New("unknown HTTP version: ", options.HTTPVersion)
 	}
+	if options.HandshakeDetour.Tag != "" {
+		if options.Detour.Tag != "" {
+			return nil, E.New("`handshake_detour` is conflict with `detour`")
+		}
+		if options.HTTPVersion == 2 {
+			return nil, E.New("`handshake_detour` requires HTTP/3")
+		}
+	}
 	tlsOptions, err := newTLSOptions(options)
 	if err != nil {
 		return nil, err
@@ -122,7 +132,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	useHTTP3 := options.HTTPVersion != 2
-	useHTTP2 := options.HTTPVersion == 2 || !options.DisableVersionFallback
+	useHTTP2 := options.HTTPVersion == 2 || !options.DisableVersionFallback && options.HandshakeDetour.Tag == ""
 	stdConfig, err := tls.NewSTDClient(ctx, logger, options.Server, connectTLSOptions)
 	if err != nil {
 		return nil, err
@@ -158,6 +168,13 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	var handshakeDialer N.Dialer
+	if options.HandshakeDetour.Tag != "" {
+		handshakeDialer, err = dialer.New(ctx, option.DialerOptions{Detour: options.HandshakeDetour}, false)
+		if err != nil {
+			return nil, err
+		}
+	}
 	serverAddr := options.ServerOptions.Build()
 	if serverAddr.Port == 0 {
 		serverAddr.Port = defaultServerPort
@@ -168,7 +185,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	}
 	loopContext, cancelLoop := context.WithCancel(ctx)
 	ep := &Endpoint{
-		Adapter:         endpoint.NewAdapterWithDialerOptions(C.TypeMASQUE, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
+		Adapter:         endpoint.NewAdapter(C.TypeMASQUE, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, common.FilterNotDefault([]string{options.Detour.Tag, options.HandshakeDetour.Tag})),
 		ctx:             ctx,
 		router:          router,
 		logger:          logger,
@@ -176,6 +193,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		loopContext:     loopContext,
 		cancelLoop:      cancelLoop,
 		outboundDialer:  outboundDialer,
+		handshakeDialer: handshakeDialer,
 		serverName:      options.Server,
 		serverAddr:      serverAddr,
 		tlsOptions:      tlsOptions,

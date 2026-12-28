@@ -26,6 +26,8 @@ type WireGuardEndpointOptions struct {
 	Workers      int                              `json:"workers,omitempty"`
 	OnDemand     bool                             `json:"on_demand,omitempty"`
 	AmneziaWG    *AmneziaWGOptions                `json:"amnezia_wg,omitempty"`
+	// HandshakeDetour carries the handshakes this side initiates, while the traffic goes direct.
+	HandshakeDetour OutboundReference `json:"handshake_detour,omitzero"`
 	DialerOptions
 }
 

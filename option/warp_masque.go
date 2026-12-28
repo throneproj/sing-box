@@ -15,6 +15,7 @@ type WARPMASQUEEndpointOptions struct {
 	PeerPublicKey          string                           `json:"peer_public_key,omitempty"`
 	HTTPVersion            int                              `json:"http_version,omitempty" enum:"2,3"`
 	DisableVersionFallback bool                             `json:"disable_version_fallback,omitempty"`
+	HandshakeDetour        OutboundReference                `json:"handshake_detour,omitzero"`
 	UDPTimeout             badoption.Duration               `json:"udp_timeout,omitempty"`
 	UDPMapping             UDPNATBehavior                   `json:"udp_mapping,omitempty"`
 	UDPFiltering           UDPNATBehavior                   `json:"udp_filtering,omitempty"`

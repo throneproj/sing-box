@@ -85,6 +85,8 @@ type Endpoint struct {
 	scope          atomic.Pointer[adapter.Scope]
 	startOnce      sync.Once
 	startErr       error
+
+	handshakeDialer N.Dialer
 }
 
 type peerConfig struct {
@@ -132,7 +134,7 @@ func newPeerConfig(peerIndex int, rawPeer option.WireGuardPeer) (peerConfig, err
 func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.WireGuardEndpointOptions) (adapter.Endpoint, error) {
 	options.UDPFragmentDefault = true
 	ep := &Endpoint{
-		Adapter:        endpoint.NewAdapterWithDialerOptions(C.TypeWireGuard, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, options.DialerOptions),
+		Adapter:        endpoint.NewAdapter(C.TypeWireGuard, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, common.FilterNotDefault([]string{options.Detour.Tag, options.HandshakeDetour.Tag})),
 		ctx:            ctx,
 		router:         router,
 		dnsRouter:      service.FromContext[adapter.DNSRouter](ctx),
@@ -146,6 +148,9 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.Detour.Tag != "" && options.ListenPort != 0 {
 		return nil, E.New("`listen_port` is conflict with `detour`")
 	}
+	if options.Detour.Tag != "" && options.HandshakeDetour.Tag != "" {
+		return nil, E.New("`handshake_detour` is conflict with `detour`")
+	}
 	outboundDialer, err := dialer.NewWithOptions(dialer.Options{
 		Context: ctx,
 		Options: options.DialerOptions,
@@ -158,6 +163,12 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	ep.outboundDialer = outboundDialer
+	if options.HandshakeDetour.Tag != "" {
+		ep.handshakeDialer, err = dialer.New(ctx, option.DialerOptions{Detour: options.HandshakeDetour}, false)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if options.Detour.Tag == "" {
 		ep.udpDialer, err = dialer.NewDefault(ctx, options.DialerOptions)
 		if err != nil {
@@ -328,6 +339,7 @@ func (w *Endpoint) newLink(wgDevice *wireguard.Device[struct{}]) *udp.Link[struc
 		return udp.NewLink(w.ctx, wgDevice, options, w.listenPort)
 	}
 	options.UDPListener = w.udpDialer
+	options.HandshakeDetour = w.handshakeDialer
 	options.NewOpener = w.udpDialer.QUICOpener()
 	powerManager := service.FromContext[*powerreport.Manager](w.ctx)
 	if powerManager != nil {

@@ -278,7 +278,21 @@ func (e *Endpoint) handshake(ctx context.Context, useHTTP2 bool) (carrierHandsha
 	if err != nil {
 		return nil, err
 	}
-	packetConn, serverAddr, err := e.listenPacket(ctx)
+	if e.handshakeDialer != nil {
+		packetConn, serverAddr, err := e.listenPacket(ctx, e.handshakeDialer)
+		if err != nil {
+			return nil, E.Cause(err, "handshake detour")
+		}
+		listenDirect := func(ctx context.Context) (net.PacketConn, error) {
+			return e.outboundDialer.ListenPacket(ctx, serverAddr)
+		}
+		handshake, err := masquetransport.HandshakeHTTP3Detour(ctx, packetConn, listenDirect, e.localAddresses[0].Addr(), serverAddr, stdConfig, e.quicConfig)
+		if err != nil {
+			return nil, err
+		}
+		return handshake, nil
+	}
+	packetConn, serverAddr, err := e.listenPacket(ctx, e.outboundDialer)
 	if err != nil {
 		return nil, err
 	}
@@ -290,9 +304,9 @@ func (e *Endpoint) handshake(ctx context.Context, useHTTP2 bool) (carrierHandsha
 }
 
 // listenPacket resolves the server itself: the resolve dialer would hide the socket behind a NAT wrapper.
-func (e *Endpoint) listenPacket(ctx context.Context) (net.PacketConn, M.Socksaddr, error) {
+func (e *Endpoint) listenPacket(ctx context.Context, packetDialer N.Dialer) (net.PacketConn, M.Socksaddr, error) {
 	if !e.serverAddr.IsDomain() {
-		packetConn, err := e.outboundDialer.ListenPacket(ctx, e.serverAddr)
+		packetConn, err := packetDialer.ListenPacket(ctx, e.serverAddr)
 		return packetConn, e.serverAddr, err
 	}
 	var queryOptions adapter.DNSQueryOptions
@@ -303,7 +317,7 @@ func (e *Endpoint) listenPacket(ctx context.Context) (net.PacketConn, M.Socksadd
 	if err != nil {
 		return nil, M.Socksaddr{}, err
 	}
-	packetConn, address, err := N.ListenSerial(ctx, e.outboundDialer, e.serverAddr, addresses)
+	packetConn, address, err := N.ListenSerial(ctx, packetDialer, e.serverAddr, addresses)
 	if err != nil {
 		return nil, M.Socksaddr{}, err
 	}
