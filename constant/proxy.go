@@ -56,6 +56,7 @@ const (
 	TypeMASQUE             = "masque"
 	TypeDNSTT              = "dnstt"
 	TypeMasterDNS          = "masterdns"
+	TypeSudoku             = "sudoku"
 )
 
 const (
@@ -152,6 +153,8 @@ func ProxyDisplayName(proxyType string) string {
 		return "DNSTT"
 	case TypeMasterDNS:
 		return "MasterDNS"
+	case TypeSudoku:
+		return "Sudoku"
 	case TypeSelector:
 		return "Selector"
 	case TypeURLTest:
