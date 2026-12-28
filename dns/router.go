@@ -460,7 +460,9 @@ type dnsEvaluatedFuture struct {
 	done      chan struct{}
 	response  *mDNS.Msg
 	err       error
-	settled   bool
+	// Only the rule walker sets settled. A closed done channel alone does
+	// not guarantee the answer is in the walker's namedResponses yet.
+	settled bool
 }
 
 func (f *dnsEvaluatedFuture) resolved() bool {
@@ -589,14 +591,14 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 				)
 				for _, responseTag := range currentRule.MatchResponseTags() {
 					future := state.namedFutures[responseTag]
-					if future != nil && !future.resolved() {
+					if future != nil && !future.settled {
 						pendingFutures = append(pendingFutures, future)
 					}
 				}
 				bindsAnonymous := currentRule.MatchResponseAnonymous()
 				if bindsAnonymous {
 					anonymousFuture = state.anonymousFuture
-					if anonymousFuture != nil && !anonymousFuture.resolved() {
+					if anonymousFuture != nil && !anonymousFuture.settled {
 						pendingFutures = append(pendingFutures, anonymousFuture)
 					}
 				}
@@ -626,13 +628,13 @@ func (r *Router) walkDNSRules(ctx context.Context, rules []adapter.DNSRule, mess
 			var awaitFuture *dnsEvaluatedFuture
 			for _, responseTag := range currentRule.MatchResponseTags() {
 				future := state.namedFutures[responseTag]
-				if future != nil && !future.resolved() {
+				if future != nil && !future.settled {
 					awaitFuture = future
 					break
 				}
 			}
 			if awaitFuture == nil && currentRule.MatchResponseAnonymous() {
-				if future := state.anonymousFuture; future != nil && !future.resolved() {
+				if future := state.anonymousFuture; future != nil && !future.settled {
 					awaitFuture = future
 				}
 			}
@@ -810,7 +812,7 @@ func (r *Router) sweepArmedDNSRules(ctx context.Context, message *mDNS.Msg, stat
 		armed := state.armedRules[index]
 		ready := true
 		for _, future := range armed.futures {
-			if !future.resolved() {
+			if !future.settled {
 				ready = false
 				break
 			}
