@@ -598,3 +598,55 @@ func TestDNSLogicalRace(t *testing.T) {
 	require.Equal(t, netip.MustParseAddr("192.0.2.3"), responseAddress(t, result.response))
 	require.GreaterOrEqual(t, time.Since(startTime), 240*time.Millisecond)
 }
+
+// Hold the successful answer until the rule walker has taken its snapshot.
+// The callback runs on the walker goroutine so this interleaving needs no timers.
+type heldDNSTransport struct {
+	*fakeDNSTransport
+	complete func()
+}
+
+func (t *heldDNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
+	t.complete = sync.OnceFunc(func() { callback(t.Exchange(ctx, message)) })
+}
+
+type completeOnBinding struct {
+	adapter.DNSRule
+	held *heldDNSTransport
+}
+
+func (r completeOnBinding) Race() bool {
+	r.held.complete()
+	return r.DNSRule.Race()
+}
+
+func TestDNSResponseBetweenSettlementAndMatch(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		race                bool
+	}{
+		{"already armed", "ok", "fail", true},
+		{"being armed", "fail", "ok", true},
+		{"ordered", "fail", "ok", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok := &heldDNSTransport{fakeDNSTransport: &fakeDNSTransport{tag: "ok", address: netip.MustParseAddr("192.0.2.1")}}
+			fail := &fakeDNSTransport{tag: "fail", immediate: true, rcode: mDNS.RcodeServerFailure}
+			final := &fakeDNSTransport{tag: "final", immediate: true, rcode: mDNS.RcodeServerFailure}
+			router := raceTestRouter(t, fail, final)
+			router.transport.(*fakeDNSTransportManager).transports[ok.tag] = ok
+			rules := raceTestRules(t, []option.DNSRule{
+				evaluateRule("ok", "ok", false),
+				evaluateRule("fail", "fail", false),
+				respondRule(tc.first, tc.race, true),
+				respondRule(tc.second, tc.race, true),
+			})
+			rules[3] = completeOnBinding{DNSRule: rules[3], held: ok}
+			result := raceTestExchange(router, rules)
+			require.NoError(t, result.err)
+			require.Zero(t, final.queryCount.Load(), "a valid answer must prevent fallback")
+			require.Same(t, ok, result.transport)
+			require.Equal(t, ok.address, responseAddress(t, result.response))
+		})
+	}
+}
