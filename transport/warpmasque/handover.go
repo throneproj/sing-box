@@ -5,12 +5,14 @@ import (
 	"crypto/tls"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing-tun/gtcpip/header"
+	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 
@@ -18,13 +20,14 @@ import (
 )
 
 const (
-	handoverProbeInterval  = 150 * time.Millisecond
-	handoverSettleTimeout  = 1200 * time.Millisecond
-	handoverAttemptTimeout = 1600 * time.Millisecond
-	handoverAttempts       = 5
+	handoverProbeInterval = 150 * time.Millisecond
+	handoverSettleTimeout = 1200 * time.Millisecond
+	handoverRoundTimeout  = 600 * time.Millisecond
+	// A socket that has received something has found the right server, even if the reply to the probes is lost.
+	handoverConfirmTimeout = 2 * time.Second
+	handoverRounds         = 9
+	handoverRoundSockets   = 48
 	handoverProbePort      = 52000
-	// Until it has validated the new path, a server sends at most three times the bytes that arrived on it.
-	handoverProbePadding = 1000
 )
 
 // HandoverHandshake is an HTTP3Handshake made behind a detour, which Open moves to a direct socket.
@@ -37,7 +40,7 @@ type HandoverHandshake struct {
 
 // HandshakeHTTP3Detour takes ownership of packetConn. The probes that verify the direct path come from localAddress.
 func HandshakeHTTP3Detour(ctx context.Context, packetConn net.PacketConn, listenDirect func(ctx context.Context) (net.PacketConn, error), localAddress netip.Addr, destination M.Socksaddr, tlsConfig *tls.Config, quicConfig *quic.Config) (*HandoverHandshake, error) {
-	conn := &handoverConn{conn: packetConn, remote: destination.UDPAddr()}
+	conn := &handoverConn{sockets: []net.PacketConn{packetConn}, remote: destination.UDPAddr()}
 	handshake, err := HandshakeHTTP3(ctx, conn, destination, tlsConfig, quicConfig)
 	if err != nil {
 		return nil, err
@@ -58,31 +61,53 @@ func (h *HandoverHandshake) Open(ctx context.Context) (Conn, error) {
 	return conn, nil
 }
 
+// handover needs many sockets where Cloudflare does not forward to the server that made the handshake, as the source port picks one.
 func (h *HandoverHandshake) handover(ctx context.Context, conn *http3Conn) error {
+	conn.moved = true
 	// The tunnel should carry packets before its path changes, but the move decides.
 	_, err := h.awaitReply(ctx, conn, handoverProbePort, handoverSettleTimeout)
 	if err != nil {
 		return err
 	}
-	for attempt := range handoverAttempts {
-		packetConn, err := h.listenDirect(ctx)
+	socketCount := 1
+	for round := range handoverRounds {
+		sockets, err := h.listen(ctx, socketCount)
 		if err != nil {
 			return E.Cause(err, "listen on the direct path")
 		}
-		qtls.SetDesiredBufferSizes(packetConn)
-		err = h.packetConn.replace(packetConn)
+		err = h.packetConn.replace(sockets)
 		if err != nil {
 			return err
 		}
-		replied, err := h.awaitReply(ctx, conn, handoverProbePort+1+uint16(attempt), handoverAttemptTimeout)
+		port := handoverProbePort + 1 + uint16(round)
+		replied, err := h.awaitReply(ctx, conn, port, handoverRoundTimeout)
+		if !replied && err == nil && h.packetConn.hasReceived() {
+			replied, err = h.awaitReply(ctx, conn, port, handoverConfirmTimeout)
+		}
 		if replied || err != nil {
 			return err
 		}
+		socketCount = handoverRoundSockets
 	}
 	return E.New("no reply on the direct path: UDP is blocked, or the handshake detour reaches another data center")
 }
 
-// awaitReply sends probes from a port no other attempt uses, as late replies to those are no proof for this path.
+func (h *HandoverHandshake) listen(ctx context.Context, count int) ([]net.PacketConn, error) {
+	sockets := make([]net.PacketConn, 0, count)
+	for range count {
+		socket, err := h.listenDirect(ctx)
+		if err != nil {
+			if len(sockets) > 0 {
+				break
+			}
+			return nil, err
+		}
+		sockets = append(sockets, socket)
+	}
+	return sockets, nil
+}
+
+// awaitReply sends probes from a port no other round uses, as late replies to those are no proof for this path.
 func (h *HandoverHandshake) awaitReply(ctx context.Context, conn *http3Conn, port uint16, timeout time.Duration) (bool, error) {
 	probe, err := buildHandoverProbe(h.localAddress, port)
 	if err != nil {
@@ -136,8 +161,6 @@ func isHandoverReply(datagram []byte, port uint16) bool {
 func buildHandoverProbe(source netip.Addr, port uint16) ([]byte, error) {
 	var message mDNS.Msg
 	message.SetQuestion("cloudflare.com.", mDNS.TypeA)
-	message.SetEdns0(mDNS.DefaultMsgSize, false)
-	message.IsEdns0().Option = []mDNS.EDNS0{&mDNS.EDNS0_PADDING{Padding: make([]byte, handoverProbePadding)}}
 	payload, err := message.Pack()
 	if err != nil {
 		return nil, E.Cause(err, "pack handover probe")
@@ -183,53 +206,99 @@ func buildHandoverProbe(source netip.Addr, port uint16) ([]byte, error) {
 
 var _ net.PacketConn = (*handoverConn)(nil)
 
-// handoverConn swaps the socket under a QUIC connection, which the server takes for a NAT rebinding: Cloudflare
-// refuses the migration quic-go can do by itself.
+// handoverConn swaps the socket under a QUIC connection, as Cloudflare refuses a migration, and keeps the first of several that receives.
 type handoverConn struct {
-	remote *net.UDPAddr
-	access sync.Mutex
-	conn   net.PacketConn
-	closed bool
+	remote  *net.UDPAddr
+	access  sync.Mutex
+	sockets []net.PacketConn
+	// The packet that decided for the only socket left, if quic-go has not read it yet.
+	packet   []byte
+	received bool
+	closed   bool
 }
 
 func (c *handoverConn) current() net.PacketConn {
 	c.access.Lock()
 	defer c.access.Unlock()
-	return c.conn
+	return c.sockets[0]
 }
 
-func (c *handoverConn) replace(conn net.PacketConn) error {
+func (c *handoverConn) hasReceived() bool {
 	c.access.Lock()
-	previous := c.conn
+	defer c.access.Unlock()
+	return c.received
+}
+
+func (c *handoverConn) replace(sockets []net.PacketConn) error {
+	c.access.Lock()
+	defer c.access.Unlock()
 	if c.closed {
-		previous = conn
-	} else {
-		c.conn = conn
-	}
-	closed := c.closed
-	c.access.Unlock()
-	previous.Close()
-	if closed {
+		closeSockets(sockets)
 		return net.ErrClosed
+	}
+	previous := c.sockets
+	c.sockets, c.packet, c.received = sockets, nil, false
+	closeSockets(previous)
+	for _, socket := range sockets[1:] {
+		go c.receive(socket)
 	}
 	return nil
 }
 
+// receive waits for the first packet of a socket that quic-go does not read.
+func (c *handoverConn) receive(socket net.PacketConn) {
+	buffer := make([]byte, buf.BufferSize)
+	n, _, err := socket.ReadFrom(buffer)
+	if err == nil {
+		c.settle(socket, buffer[:n])
+	}
+}
+
+func (c *handoverConn) settle(socket net.PacketConn, packet []byte) {
+	c.access.Lock()
+	defer c.access.Unlock()
+	index := slices.Index(c.sockets, socket)
+	if c.closed || c.received || index == -1 {
+		return
+	}
+	losers := slices.Delete(slices.Clone(c.sockets), index, index+1)
+	c.sockets, c.packet, c.received = []net.PacketConn{socket}, packet, true
+	closeSockets(losers)
+	qtls.SetDesiredBufferSizes(socket)
+}
+
 func (c *handoverConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
-		conn := c.current()
-		n, _, err := conn.ReadFrom(p)
-		if err != nil && conn != c.current() {
+		c.access.Lock()
+		socket, packet, received := c.sockets[0], c.packet, c.received
+		c.packet = nil
+		c.access.Unlock()
+		if packet != nil {
+			return copy(p, packet), c.remote, nil
+		}
+		n, _, err := socket.ReadFrom(p)
+		if err != nil && socket != c.current() {
 			continue
+		}
+		if err == nil && !received {
+			c.settle(socket, nil)
 		}
 		return n, c.remote, err
 	}
 }
 
 func (c *handoverConn) WriteTo(p []byte, _ net.Addr) (int, error) {
-	conn := c.current()
-	n, err := conn.WriteTo(p, c.remote)
-	if err != nil && conn != c.current() {
+	c.access.Lock()
+	sockets := c.sockets
+	c.access.Unlock()
+	if len(sockets) > 1 {
+		for _, socket := range sockets {
+			_, _ = socket.WriteTo(p, c.remote)
+		}
+		return len(p), nil
+	}
+	n, err := sockets[0].WriteTo(p, c.remote)
+	if err != nil && sockets[0] != c.current() {
 		return len(p), nil
 	}
 	return n, err
@@ -237,10 +306,16 @@ func (c *handoverConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 
 func (c *handoverConn) Close() error {
 	c.access.Lock()
+	defer c.access.Unlock()
 	c.closed = true
-	conn := c.conn
-	c.access.Unlock()
-	return conn.Close()
+	closeSockets(c.sockets)
+	return nil
+}
+
+func closeSockets(sockets []net.PacketConn) {
+	for _, socket := range sockets {
+		socket.Close()
+	}
 }
 
 func (c *handoverConn) LocalAddr() net.Addr {

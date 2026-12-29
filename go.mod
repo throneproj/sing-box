@@ -183,7 +183,7 @@ tool github.com/sagernet/sing-ffi/cmd/sing-ffi
 
 replace github.com/sagernet/sing => github.com/throneproj/sing v0.9.4-0.20261228151332-2c474626c5c6
 
-replace github.com/sagernet/sing-wireguard => github.com/throneproj/sing-wireguard v0.0.0-20261228160157-c8b065c96843
+replace github.com/sagernet/sing-wireguard => github.com/throneproj/sing-wireguard v0.0.0-20261229152156-b675d7e4e298
 
 replace github.com/sagernet/sing-openvpn => github.com/throneproj/sing-openvpn v0.1.1-0.20261228151341-9ff963b79814
 

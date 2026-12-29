@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/quic-go/quicvarint"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -20,6 +21,9 @@ import (
 
 // The limit quic-go reports for a datagram leaves out the packet number, which takes up to 4 bytes.
 const packetNumberSlack = 4
+
+// After a move, WARP goes back to datagrams of 1200 bytes with 53 of overhead and drops IPv6 packets that do not fit.
+const movedTCPMSS = 1200 - 53 - header.IPv6MinimumSize - header.TCPMinimumSize
 
 var _ Conn = (*http3Conn)(nil)
 
@@ -31,6 +35,7 @@ type http3Conn struct {
 	stream    *http3.RequestStream
 	// The quarter stream ID and context ID in front of every IP packet.
 	datagramPrefixLen int
+	moved             bool
 	closeOnce         sync.Once
 }
 
@@ -211,6 +216,9 @@ func (c *http3Conn) WritePacket(packet []byte) error {
 	_, err = buffer.Write(packet)
 	if err != nil {
 		return err
+	}
+	if c.moved && header.IPVersion(packet) == header.IPv6Version && len(packet) > header.IPv6MinimumSize && header.IPv6(packet).TransportProtocol() == header.TCPProtocolNumber {
+		header.TCP(buffer.From(1 + header.IPv6MinimumSize)).ClampMSS(movedTCPMSS)
 	}
 	err = c.stream.SendDatagram(buffer.Bytes())
 	var tooLargeErr *quic.DatagramTooLargeError

@@ -340,8 +340,8 @@ github.com/throneproj/sing-openconnect v0.1.1-0.20261228151342-57bd47389859 h1:4
 github.com/throneproj/sing-openconnect v0.1.1-0.20261228151342-57bd47389859/go.mod h1:ReTIMbOo8OZs50vtemGpY/nh0K/77YAoHJVqHWC9Fbc=
 github.com/throneproj/sing-openvpn v0.1.1-0.20261228151341-9ff963b79814 h1:wa7PsqVGGghVh1oQZxfgEfz1l0RNGllGsJozssU5krg=
 github.com/throneproj/sing-openvpn v0.1.1-0.20261228151341-9ff963b79814/go.mod h1:fFI1S197VpSyYCjdjzrOv2JT3j3tLfUGEabYrHKzd1U=
-github.com/throneproj/sing-wireguard v0.0.0-20261228160157-c8b065c96843 h1:unVdGPYPLFF71yttXPKkf5ldrWChAA+ezXnwXK8QwvI=
-github.com/throneproj/sing-wireguard v0.0.0-20261228160157-c8b065c96843/go.mod h1:g/z+MvPyBRuM0mWYz5groVg/Ppup9RKtqVQel3eeDwE=
+github.com/throneproj/sing-wireguard v0.0.0-20261229152156-b675d7e4e298 h1:CalmxywkZKJrSldL9a26q8iI5a2qs86in6L4L+U/hYo=
+github.com/throneproj/sing-wireguard v0.0.0-20261229152156-b675d7e4e298/go.mod h1:g/z+MvPyBRuM0mWYz5groVg/Ppup9RKtqVQel3eeDwE=
 github.com/tinylib/msgp v1.6.3 h1:bCSxiTz386UTgyT1i0MSCvdbWjVW+8sG3PjkGsZQt4s=
 github.com/tinylib/msgp v1.6.3/go.mod h1:RSp0LW9oSxFut3KzESt5Voq4GVWyS+PSulT77roAqEA=
 github.com/tjfoc/gmsm v1.4.1 h1:aMe1GlZb+0bLjn+cKTPEvvn9oUEBlJitaZiiBwsbgho=
