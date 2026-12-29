@@ -44,6 +44,9 @@ type HTTP3Handshake struct {
 // descriptor itself (GSO, ECN, batched reads, DF), which a connected one only allows through quic.DialConn,
 // and that cannot set the connection ID length.
 func HandshakeHTTP3(ctx context.Context, packetConn net.PacketConn, destination M.Socksaddr, tlsConfig *tls.Config, quicConfig *quic.Config) (*HTTP3Handshake, error) {
+	if _, isSocket := packetConn.(quic.OOBCapablePacketConn); !isSocket {
+		packetConn = &datagramConn{PacketConn: packetConn, buffer: make([]byte, buf.UDPBufferSize)}
+	}
 	transport := &quic.Transport{
 		Conn: packetConn,
 		// Cloudflare closes connections with PROTOCOL_VIOLATION now and then on the default length.
@@ -60,6 +63,24 @@ func HandshakeHTTP3(ctx context.Context, packetConn net.PacketConn, destination 
 		return nil, err
 	}
 	return &HTTP3Handshake{transport: transport, quicConn: quicConn}, nil
+}
+
+// datagramConn drops Cloudflare's path MTU probes that exceed quic-go's buffer, as others fail with io.ErrShortBuffer.
+type datagramConn struct {
+	net.PacketConn
+	buffer []byte
+}
+
+func (c *datagramConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(c.buffer)
+		if err != nil {
+			return 0, addr, err
+		}
+		if n <= len(p) {
+			return copy(p, c.buffer[:n]), addr, nil
+		}
+	}
 }
 
 // Open sends the CONNECT request and consumes the handshake, closing it on failure.
