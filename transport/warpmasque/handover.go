@@ -11,7 +11,6 @@ import (
 
 	"github.com/sagernet/quic-go"
 	"github.com/sagernet/sing-quic"
-	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -144,18 +143,11 @@ func (h *HandoverHandshake) awaitReply(ctx context.Context, conn *http3Conn, por
 }
 
 func isHandoverReply(datagram []byte, port uint16) bool {
-	if len(datagram) == 0 || datagram[0] != 0 {
+	if len(datagram) == 0 || datagram[0] != contextIDIP {
 		return false
 	}
-	packet := datagram[1:]
-	headerLength := header.IPv6MinimumSize
-	if header.IPVersion(packet) == header.IPv4Version {
-		if len(packet) < header.IPv4MinimumSize {
-			return false
-		}
-		headerLength = int(header.IPv4(packet).HeaderLength())
-	}
-	return len(packet) >= headerLength+header.UDPMinimumSize && header.UDP(packet[headerLength:]).DestinationPort() == port
+	_, destination, _ := parseUDPPacket(datagram[1:])
+	return destination.Port() == port
 }
 
 func buildHandoverProbe(source netip.Addr, port uint16) ([]byte, error) {
@@ -165,43 +157,11 @@ func buildHandoverProbe(source netip.Addr, port uint16) ([]byte, error) {
 	if err != nil {
 		return nil, E.Cause(err, "pack handover probe")
 	}
-	udpLength := header.UDPMinimumSize + len(payload)
-	var (
-		packet      []byte
-		destination netip.Addr
-	)
-	if source.Is4() {
-		destination = netip.AddrFrom4([4]byte{1, 1, 1, 1})
-		packet = make([]byte, header.IPv4MinimumSize+udpLength)
-		ipHeader := header.IPv4(packet)
-		ipHeader.Encode(&header.IPv4Fields{
-			TotalLength: uint16(len(packet)),
-			TTL:         64,
-			Protocol:    uint8(header.UDPProtocolNumber),
-			SrcAddr:     source,
-			DstAddr:     destination,
-		})
-		ipHeader.SetChecksum(^ipHeader.CalculateChecksum())
-	} else {
-		destination = netip.MustParseAddr("2606:4700:4700::1111")
-		packet = make([]byte, header.IPv6MinimumSize+udpLength)
-		header.IPv6(packet).Encode(&header.IPv6Fields{
-			PayloadLength:     uint16(udpLength),
-			TransportProtocol: header.UDPProtocolNumber,
-			HopLimit:          64,
-			SrcAddr:           source,
-			DstAddr:           destination,
-		})
+	server := netip.AddrFrom4([4]byte{1, 1, 1, 1})
+	if !source.Is4() {
+		server = netip.MustParseAddr("2606:4700:4700::1111")
 	}
-	udpHeader := header.UDP(packet[len(packet)-udpLength:])
-	udpHeader.Encode(&header.UDPFields{
-		SrcPort: port,
-		DstPort: 53,
-		Length:  uint16(udpLength),
-	})
-	copy(udpHeader.Payload(), payload)
-	udpHeader.SetChecksumFromPayload(source.AsSlice(), destination.AsSlice())
-	return packet, nil
+	return buildUDPPacket(netip.AddrPortFrom(source, port), netip.AddrPortFrom(server, 53), payload), nil
 }
 
 var _ net.PacketConn = (*handoverConn)(nil)

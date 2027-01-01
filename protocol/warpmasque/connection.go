@@ -279,18 +279,7 @@ func (e *Endpoint) handshake(ctx context.Context, useHTTP2 bool) (carrierHandsha
 		return nil, err
 	}
 	if e.handshakeDialer != nil {
-		packetConn, serverAddr, err := e.listenPacket(ctx, e.handshakeDialer)
-		if err != nil {
-			return nil, E.Cause(err, "handshake detour")
-		}
-		listenDirect := func(ctx context.Context) (net.PacketConn, error) {
-			return e.outboundDialer.ListenPacket(ctx, serverAddr)
-		}
-		handshake, err := masquetransport.HandshakeHTTP3Detour(ctx, packetConn, listenDirect, e.localAddresses[0].Addr(), serverAddr, stdConfig, e.quicConfig)
-		if err != nil {
-			return nil, err
-		}
-		return handshake, nil
+		return e.handshakeDetour(ctx, tlsOptions, stdConfig)
 	}
 	packetConn, serverAddr, err := e.listenPacket(ctx, e.outboundDialer)
 	if err != nil {
@@ -309,11 +298,7 @@ func (e *Endpoint) listenPacket(ctx context.Context, packetDialer N.Dialer) (net
 		packetConn, err := packetDialer.ListenPacket(ctx, e.serverAddr)
 		return packetConn, e.serverAddr, err
 	}
-	var queryOptions adapter.DNSQueryOptions
-	if resolveDialer, isResolveDialer := e.outboundDialer.(dialer.ResolveDialer); isResolveDialer {
-		queryOptions = resolveDialer.QueryOptions()
-	}
-	addresses, err := e.dnsRouter.Lookup(log.ContextWithOverrideLevel(ctx, log.LevelDebug), e.serverAddr.Fqdn, queryOptions)
+	addresses, err := e.lookupServer(ctx)
 	if err != nil {
 		return nil, M.Socksaddr{}, err
 	}
@@ -322,6 +307,14 @@ func (e *Endpoint) listenPacket(ctx context.Context, packetDialer N.Dialer) (net
 		return nil, M.Socksaddr{}, err
 	}
 	return packetConn, M.SocksaddrFrom(address, e.serverAddr.Port), nil
+}
+
+func (e *Endpoint) lookupServer(ctx context.Context) ([]netip.Addr, error) {
+	var queryOptions adapter.DNSQueryOptions
+	if resolveDialer, isResolveDialer := e.outboundDialer.(dialer.ResolveDialer); isResolveDialer {
+		queryOptions = resolveDialer.QueryOptions()
+	}
+	return e.dnsRouter.Lookup(log.ContextWithOverrideLevel(ctx, log.LevelDebug), e.serverAddr.Fqdn, queryOptions)
 }
 
 func clientTLSOptions(tlsOptions option.OutboundTLSOptions, privateKey *ecdsa.PrivateKey, privateKeyPEM string, now time.Time) (option.OutboundTLSOptions, error) {

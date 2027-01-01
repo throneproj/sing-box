@@ -137,7 +137,7 @@ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	if useHTTP2 {
+	if useHTTP2 || options.HandshakeDetour.Tag != "" {
 		_, err = tls.NewClient(ctx, logger, options.Server, connectTLSOptions)
 		if err != nil {
 			return nil, err
