@@ -186,3 +186,5 @@ replace github.com/sagernet/sing-wireguard => github.com/throneproj/sing-wiregua
 replace github.com/sagernet/sing-openvpn => github.com/throneproj/sing-openvpn v0.1.1-0.20261231153358-757b1d6d566f
 
 replace github.com/sagernet/sing-openconnect => github.com/throneproj/sing-openconnect v0.1.1-0.20261228151342-57bd47389859
+
+replace github.com/sagernet/quic-go => github.com/throneproj/quic-go v0.66.0-sing-box-mod.1.0.20270101152830-51a9e5a7dbb8

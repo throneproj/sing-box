@@ -83,12 +83,24 @@ func (h *HandoverHandshake) handover(ctx context.Context, conn *http3Conn) error
 		if !replied && err == nil && h.packetConn.hasReceived() {
 			replied, err = h.awaitReply(ctx, conn, port, handoverConfirmTimeout)
 		}
-		if replied || err != nil {
+		if err != nil {
 			return err
+		}
+		if replied {
+			return h.confirm(ctx, conn)
 		}
 		socketCount = handoverRoundSockets
 	}
 	return E.New("no reply on the direct path: UDP is blocked, or the handshake detour reaches another data center")
+}
+
+// confirm asks once more, as Cloudflare sends larger packets once it has verified the path, which the first reply does not wait for.
+func (h *HandoverHandshake) confirm(ctx context.Context, conn *http3Conn) error {
+	replied, err := h.awaitReply(ctx, conn, handoverProbePort+1+handoverRounds, handoverConfirmTimeout)
+	if !replied && err == nil {
+		return E.New("the direct path went silent after the move, it may not carry packets of this size")
+	}
+	return err
 }
 
 func (h *HandoverHandshake) listen(ctx context.Context, count int) ([]net.PacketConn, error) {

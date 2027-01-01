@@ -304,6 +304,11 @@ func newQUICConfig(options option.WARPMASQUEEndpointOptions, handshakeTimeout ti
 		// Without PMTUD the packet size never grows, so it must fit a full-MTU packet from the start.
 		quicConfig.InitialPacketSize = uint16(min(endpointMTU(options)+datagramOverhead, math.MaxUint16))
 	}
+	if options.HandshakeDetour.Tag != "" {
+		// After a move Cloudflare starts over at the largest size allowed, with the check of the new path inside such
+		// packets. A path that drops them goes silent, so allow no more than a full-MTU packet needs.
+		quicConfig.MaxUDPPayloadSize = uint16(min(endpointMTU(options)+datagramOverhead, math.MaxUint16))
+	}
 	if options.MaxConcurrentStreams > 0 {
 		quicConfig.MaxIncomingStreams = int64(options.MaxConcurrentStreams)
 	}
